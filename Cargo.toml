@@ -1,0 +1,39 @@
+[package]
+name = "icloud-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "MCP server for iCloud Mail (IMAP/SMTP), Calendar (CalDAV) and Contacts (CardDAV)"
+rust-version = "1.85"
+
+[[bin]]
+name = "icloud-mcp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+chrono = "0.4"
+chrono-tz = "0.10"
+futures = "0.3"
+iana-time-zone = "0.1"
+lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "hostname"] }
+mail-parser = "0.11"
+reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "rustls"] }
+rmcp = { version = "3.12", features = ["server", "transport-io", "macros"] }
+roxmltree = "0.21"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+webpki-roots = "1"
+
+[profile.release]
+lto = "thin"
+strip = true
