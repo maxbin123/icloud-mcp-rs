@@ -31,6 +31,9 @@ pub enum Error {
     )]
     Conflict(String),
 
+    #[error("Too large: {0}")]
+    TooLarge(String),
+
     #[error("IMAP error: {0}")]
     Imap(String),
 

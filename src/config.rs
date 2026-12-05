@@ -15,6 +15,9 @@ pub const CARDDAV_URL: &str = "https://contacts.icloud.com/";
 pub const MAX_RESULTS: usize = 50;
 /// Email bodies longer than this are truncated before being returned.
 pub const EMAIL_BODY_MAX_CHARS: usize = 50_000;
+/// Largest attachment (decoded) that get-attachment returns. The base64 in the
+/// response is about a third larger.
+pub const ATTACHMENT_MAX_BYTES: usize = 25 * 1024 * 1024;
 
 /// A string that never shows up in `Debug` or `Display` output.
 #[derive(Clone)]

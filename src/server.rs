@@ -18,7 +18,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::calendar::{self, CalDav, Calendar, Event, ical::EventChanges};
 use crate::config::{Config, MAX_RESULTS};
 use crate::contacts::{CardDav, vcard::Contact, vcard::NewContact};
-use crate::email::{EmailSummary, Folder, Imap, SearchCriteria, smtp};
+use crate::email::{AttachmentSelector, EmailSummary, Folder, Imap, SearchCriteria, smtp};
 use crate::error::{Error, Result};
 use crate::util::parse_time_input;
 
@@ -30,6 +30,27 @@ pub struct ListOutput<T> {
     pub items: Vec<T>,
     /// Number of items returned.
     pub total: usize,
+}
+
+/// Output of get-attachment.
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentOutput {
+    pub uid: u32,
+    pub folder: String,
+    /// Position in read-email's attachment list (0-based), if the part is listed there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    /// IMAP MIME part number.
+    pub part: String,
+    pub filename: String,
+    pub content_type: String,
+    /// Size in bytes after decoding (the real file size).
+    pub size: usize,
+    /// Content-Transfer-Encoding the part had on the server; already undone in contentBase64.
+    pub transfer_encoding: String,
+    /// The file's bytes as standard base64 (padded, no line breaks).
+    pub content_base64: String,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -97,6 +118,46 @@ fn parse_uid(s: &str) -> Result<u32> {
         .ok_or_else(|| Error::invalid(format!("uid must be a positive IMAP UID, got {s:?}")))
 }
 
+/// Accept an optional index as either a JSON number or a numeric string.
+fn de_opt_index<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<u32>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Index {
+        N(u32),
+        S(String),
+    }
+    match Option::<Index>::deserialize(d)? {
+        None => Ok(None),
+        Some(Index::N(n)) => Ok(Some(n)),
+        Some(Index::S(s)) if s.trim().is_empty() => Ok(None),
+        Some(Index::S(s)) => s
+            .trim()
+            .parse()
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom(format!("index must be a non-negative integer, got {s:?}"))),
+    }
+}
+
+fn attachment_selector(p: &GetAttachmentParams) -> Result<AttachmentSelector> {
+    let mut given = Vec::new();
+    if let Some(i) = p.index {
+        given.push(AttachmentSelector::Index(i as usize));
+    }
+    if let Some(f) = p.filename.as_deref().filter(|f| !f.trim().is_empty()) {
+        given.push(AttachmentSelector::Filename(f.to_string()));
+    }
+    if let Some(part) = opt(&p.part) {
+        given.push(AttachmentSelector::Part(part.to_string()));
+    }
+    match given.len() {
+        1 => Ok(given.remove(0)),
+        0 => Err(Error::invalid(
+            "Pass which attachment to download: index (from read-email's attachment list) or filename.",
+        )),
+        _ => Err(Error::invalid("Pass only one of index, filename or part.")),
+    }
+}
+
 fn parse_day(field: &str, s: &Option<String>) -> Result<Option<NaiveDate>> {
     let Some(s) = opt(s) else { return Ok(None) };
     let day = s.get(..10).unwrap_or(s);
@@ -127,6 +188,24 @@ pub struct ReadEmailParams {
     pub uid: String,
     /// Folder the UID belongs to (UIDs are per folder). Default: inbox.
     pub folder: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GetAttachmentParams {
+    /// IMAP UID of the email, from list-emails or search-emails.
+    #[serde(deserialize_with = "de_uid")]
+    pub uid: String,
+    /// Folder the UID belongs to (UIDs are per folder). Default: inbox.
+    pub folder: Option<String>,
+    /// Attachment `index` from read-email (0-based). Pass this or filename.
+    #[serde(default, deserialize_with = "de_opt_index")]
+    #[schemars(with = "Option<u32>")]
+    pub index: Option<u32>,
+    /// Attachment file name as read-email shows it. An exact match is preferred; otherwise case is ignored.
+    pub filename: Option<String>,
+    /// Alternatively, the IMAP MIME part number from read-email's `part` (e.g. "2" or "1.3").
+    pub part: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -473,7 +552,7 @@ impl ICloudServer {
 
     #[tool(
         name = "read-email",
-        description = "Reads one email by IMAP uid: headers, plain-text body (HTML is converted to text, bodies over 50,000 characters are truncated) and attachment names. Does not mark the email as read.",
+        description = "Reads one email by IMAP uid: headers, plain-text body (HTML is converted to text, bodies over 50,000 characters are truncated) and attachments (name, type, size, plus the index and MIME part that get-attachment takes). Does not mark the email as read.",
         annotations(title = "Read Email", read_only_hint = true, idempotent_hint = true, open_world_hint = true)
     )]
     async fn read_email(&self, Parameters(p): Parameters<ReadEmailParams>) -> ToolResult {
@@ -504,15 +583,59 @@ impl ICloudServer {
             if !e.attachments.is_empty() {
                 t.push_str(&format!("\n\nAttachments ({}):", e.attachments.len()));
                 for a in &e.attachments {
+                    let index = a.index.map(|i| format!("[{i}] ")).unwrap_or_default();
+                    let part = a.part.as_deref().map(|p| format!(", part {p}")).unwrap_or_default();
                     t.push_str(&format!(
-                        "\n- {} ({}, {} KB)",
+                        "\n- {index}{} ({}, {} KB{part})",
                         a.filename,
                         a.content_type,
                         a.size.div_ceil(1024)
                     ));
                 }
+                t.push_str("\nUse get-attachment with the [index] or filename to download one.");
             }
             Ok(structured(t, &e))
+        })
+        .await
+    }
+
+    #[tool(
+        name = "get-attachment",
+        description = "Downloads one attachment of an email, chosen by its index from read-email's attachment list or by its file name, and returns the file as base64 with its name, MIME type and decoded size in bytes. Only that MIME part is fetched, the transfer encoding (base64, quoted-printable) is undone, and the email is not marked as read. Attachments over 25 MB are refused.",
+        output_schema = schema_for_output::<AttachmentOutput>(),
+        annotations(title = "Get Email Attachment", read_only_hint = true, idempotent_hint = true, open_world_hint = true)
+    )]
+    async fn get_attachment(&self, Parameters(p): Parameters<GetAttachmentParams>) -> ToolResult {
+        run("get-attachment", async {
+            use base64::Engine;
+            let uid = parse_uid(&p.uid)?;
+            let selector = attachment_selector(&p)?;
+            let folder = opt(&p.folder).unwrap_or("INBOX");
+            let a = self.inner.imap.get_attachment(folder, uid, &selector).await?;
+            let out = AttachmentOutput {
+                uid: a.uid,
+                folder: a.folder,
+                index: a.index,
+                part: a.part,
+                filename: a.filename,
+                content_type: a.content_type,
+                size: a.data.len(),
+                transfer_encoding: a.transfer_encoding.to_string(),
+                content_base64: base64::engine::general_purpose::STANDARD.encode(&a.data),
+            };
+            drop(a.data);
+            let t = format!(
+                "Attachment: {}\nType: {}\nSize: {} bytes\nIndex: {}\nPart: {}\nEmail: UID {} in {}\n\nContent (base64):\n{}",
+                out.filename,
+                out.content_type,
+                out.size,
+                out.index.map(|i| i.to_string()).unwrap_or_else(|| "-".into()),
+                out.part,
+                out.uid,
+                out.folder,
+                out.content_base64
+            );
+            Ok(structured(t, &out))
         })
         .await
     }
@@ -984,5 +1107,33 @@ impl ServerHandler for ICloudServer {
                  user first.",
                 tz = self.inner.cfg.timezone
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(json: serde_json::Value) -> GetAttachmentParams {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn get_attachment_selector() {
+        let p = params(serde_json::json!({"uid": 28407, "index": 1}));
+        assert!(matches!(attachment_selector(&p).unwrap(), AttachmentSelector::Index(1)));
+        let p = params(serde_json::json!({"uid": "28407", "folder": "INBOX", "index": "0"}));
+        assert!(matches!(attachment_selector(&p).unwrap(), AttachmentSelector::Index(0)));
+        let p = params(serde_json::json!({"uid": 1, "filename": "CARD_EUR_004267_155839766.xlsx"}));
+        assert!(matches!(attachment_selector(&p).unwrap(), AttachmentSelector::Filename(f) if f == "CARD_EUR_004267_155839766.xlsx"));
+        let p = params(serde_json::json!({"uid": 1, "part": " 1.2 "}));
+        assert!(matches!(attachment_selector(&p).unwrap(), AttachmentSelector::Part(s) if s == "1.2"));
+
+        let none = params(serde_json::json!({"uid": 1, "filename": " "}));
+        assert!(attachment_selector(&none).unwrap_err().to_string().contains("index"));
+        let both = params(serde_json::json!({"uid": 1, "index": 0, "filename": "a.pdf"}));
+        assert!(attachment_selector(&both).unwrap_err().to_string().contains("only one"));
+        assert!(serde_json::from_value::<GetAttachmentParams>(serde_json::json!({"uid": 1, "index": "-1"})).is_err());
+        assert!(serde_json::from_value::<GetAttachmentParams>(serde_json::json!({"uid": 1, "index": -1})).is_err());
     }
 }

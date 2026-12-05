@@ -11,14 +11,15 @@ AppleScript mode. That means no `set-mode` tool and no Reminders, Notes,
 Messages or Safari tools, because iCloud doesn't expose those over these
 protocols.
 
-## Tools (18)
+## Tools (19)
 
 | Area | Tool | Notes |
 |---|---|---|
 | Server | `about` | Version, account, sender address, time zone |
 | | `check-auth-status` | Logs in to IMAP, SMTP, CalDAV and CardDAV and reports each one |
 | Mail | `list-emails` | `folder?`, `count?` (≤50). Newest first |
-| | `read-email` | `uid`, `folder?`. Text body (HTML converted), attachment list, Message-ID. Doesn't mark the email read |
+| | `read-email` | `uid`, `folder?`. Text body (HTML converted), attachment list (with `index` and MIME `part`), Message-ID. Doesn't mark the email read |
+| | `get-attachment` | `uid`, `folder?`, and one of `index` / `filename` / `part`. Returns the file as base64 with name, MIME type and decoded size (≤25 MB). Doesn't mark the email read |
 | | `send-email` | `to`, `subject`, `body`, `cc?`, `bcc?`, `isHtml?`, `inReplyTo?` |
 | | `search-emails` | `query?`, `from?`, `to?`, `subject?`, `unreadOnly?`, `since?`, `before?`, `folder?`, `count?` |
 | | `mark-as-read` | `uid`, `folder?`, `isRead?` |
@@ -109,6 +110,28 @@ open-world). Every list tool returns typed `structuredContent` with an
 - **Recurring events.** `list-events` asks the server to expand occurrences.
   An event URL refers to the whole series, so `update-event` and
   `delete-event` act on every occurrence.
+- **Attachments.** `read-email` gives each attachment a 0-based `index` and
+  its IMAP MIME `part` number. `get-attachment` takes `uid` + `folder` and
+  one of `index`, `filename` (exact match preferred, else case-insensitive;
+  ambiguous names are refused) or `part`. It reads the MIME structure with
+  `BODYSTRUCTURE`, then fetches only that part with `UID FETCH … BODY.PEEK[<part>]`
+  from a folder opened with `EXAMINE`, so the `\Seen` flag never changes.
+  Base64 and quoted-printable are decoded; 7bit/8bit/binary are returned as is.
+  The result (`structuredContent`, and the same data in the text block) is:
+
+  ```json
+  {
+    "uid": 28407, "folder": "INBOX", "index": 0, "part": "2",
+    "filename": "statement.xlsx",
+    "contentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "size": 72518, "transferEncoding": "base64",
+    "contentBase64": "UEsDBBQABgAIAAAAIQ…"
+  }
+  ```
+
+  `size` is the decoded file size in bytes. Attachments larger than 25 MB
+  (decoded) are refused with a "Too large" error, before download when the
+  encoded size already shows it.
 - **Contacts** are cached in memory per address book and refetched only when
   the address book's CTag changes. Contact groups are skipped.
 
@@ -130,7 +153,7 @@ open-world). Every list tool returns typed `structuredContent` with an
 ## Development
 
 ```bash
-cargo test     # unit tests: iCalendar/vCard parsing and editing, WebDAV XML, IMAP quoting, mUTF-7, dates
+cargo test     # unit tests: iCalendar/vCard parsing and editing, WebDAV XML, IMAP quoting, mUTF-7, dates, MIME parts and transfer decoding
 cargo clippy --all-targets
 ```
 
@@ -145,7 +168,7 @@ src/
 ├── util.rs          time parsing, truncation, modified UTF-7
 ├── contentline.rs   shared iCalendar/vCard line syntax
 ├── dav.rs           WebDAV client, discovery, multistatus parsing, URL allow-list
-├── email/           IMAP (pooled session, auto-reconnect) and SMTP
+├── email/           IMAP (pooled session, auto-reconnect), SMTP, MIME part numbering and decoding
 ├── calendar/        CalDAV client and iCalendar handling
 └── contacts/        CardDAV client and vCard handling
 ```
