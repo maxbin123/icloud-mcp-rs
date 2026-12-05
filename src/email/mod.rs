@@ -1,10 +1,13 @@
 //! iCloud Mail over IMAP (reading) and SMTP (sending).
 
+pub mod mime;
 pub mod smtp;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_imap::imap_proto::{MessageSection, SectionPath};
 use async_imap::types::{Fetch, Flag, NameAttribute};
 use chrono::{DateTime, NaiveDate, Utc};
 use futures::TryStreamExt;
@@ -16,7 +19,7 @@ use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 
-use crate::config::{Config, EMAIL_BODY_MAX_CHARS, IMAP_HOST, IMAP_PORT};
+use crate::config::{ATTACHMENT_MAX_BYTES, Config, EMAIL_BODY_MAX_CHARS, IMAP_HOST, IMAP_PORT};
 use crate::error::{Error, Result};
 use crate::util::{iso, mutf7_decode, truncate_chars};
 
@@ -63,9 +66,43 @@ pub struct EmailSummary {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Attachment {
+    /// Position to pass as `index` to get-attachment (0-based). Absent in the
+    /// rare case the server's view of the MIME structure differs from ours;
+    /// use `part` or `filename` then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    /// IMAP MIME part number (e.g. "2" or "1.3"); get-attachment also accepts it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
     pub filename: String,
     pub content_type: String,
+    /// Decoded size in bytes.
     pub size: usize,
+}
+
+/// Which attachment get-attachment should return.
+#[derive(Debug, Clone)]
+pub enum AttachmentSelector {
+    /// Position in read-email's attachment list (0-based).
+    Index(usize),
+    Filename(String),
+    /// IMAP part number such as "2" or "1.3".
+    Part(String),
+}
+
+/// One downloaded attachment.
+#[derive(Debug, Clone)]
+pub struct AttachmentData {
+    pub uid: u32,
+    pub folder: String,
+    pub index: Option<usize>,
+    pub part: String,
+    pub filename: String,
+    pub content_type: String,
+    /// Content-Transfer-Encoding the part had on the server.
+    pub transfer_encoding: &'static str,
+    /// Decoded bytes.
+    pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -268,6 +305,17 @@ impl Imap {
         with_conn!(self, |c| Self::op_read(c, folder, uid, tz))
     }
 
+    /// Download one attachment without touching its flags: the folder is
+    /// opened with EXAMINE (read-only) and every fetch uses BODY.PEEK.
+    pub async fn get_attachment(
+        &self,
+        folder: &str,
+        uid: u32,
+        selector: &AttachmentSelector,
+    ) -> Result<AttachmentData> {
+        with_conn!(self, |c| Self::op_get_attachment(c, folder, uid, selector, ATTACHMENT_MAX_BYTES))
+    }
+
     pub async fn set_seen(&self, folder: &str, uid: u32, seen: bool) -> Result<()> {
         with_conn!(self, |c| Self::op_set_seen(c, folder, uid, seen))
     }
@@ -412,7 +460,7 @@ impl Imap {
         c.session.examine(&wire).await.map_err(map_imap)?;
         let fetches: Vec<Fetch> = c
             .session
-            .uid_fetch(uid.to_string(), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+            .uid_fetch(uid.to_string(), "(UID FLAGS INTERNALDATE BODYSTRUCTURE BODY.PEEK[])")
             .await
             .map_err(map_imap)?
             .try_collect()
@@ -436,20 +484,27 @@ impl Imap {
             .unwrap_or_default();
         let (body, body_truncated) = truncate_chars(body.trim(), EMAIL_BODY_MAX_CHARS);
 
+        // Number attachments from BODYSTRUCTURE, exactly as get-attachment does.
+        let leaves = f.bodystructure().map(mime::leaves).unwrap_or_default();
+        let index_of: HashMap<&str, usize> = leaves
+            .iter()
+            .filter(|l| l.is_attachment)
+            .enumerate()
+            .map(|(i, l)| (l.part.as_str(), i))
+            .collect();
+        let part_numbers = mime::part_numbers(&msg);
         let attachments = msg
-            .attachments()
-            .map(|a| Attachment {
+            .attachments
+            .iter()
+            .filter_map(|id| Some((part_numbers.get(id), msg.part(*id)?)))
+            .map(|(part, a)| Attachment {
+                index: part.and_then(|p| index_of.get(p.as_str()).copied()),
+                part: part.cloned(),
                 filename: a
                     .attachment_name()
                     .map(str::to_string)
-                    .unwrap_or_else(|| "(unnamed)".into()),
-                content_type: a
-                    .content_type()
-                    .map(|ct| match ct.subtype() {
-                        Some(sub) => format!("{}/{}", ct.ctype(), sub),
-                        None => ct.ctype().to_string(),
-                    })
-                    .unwrap_or_else(|| "application/octet-stream".into()),
+                    .unwrap_or_else(|| UNNAMED.into()),
+                content_type: mime_type_of(a).unwrap_or_else(|| "application/octet-stream".into()),
                 size: a.len(),
             })
             .collect();
@@ -477,6 +532,175 @@ impl Imap {
         })
     }
 
+    async fn op_get_attachment(
+        c: &mut Conn,
+        folder: &str,
+        uid: u32,
+        selector: &AttachmentSelector,
+        max_bytes: usize,
+    ) -> Result<AttachmentData> {
+        let (display, wire) = Self::resolve_folder(c, folder).await?;
+        // EXAMINE opens the folder read-only, so nothing below can set \Seen.
+        c.session.examine(&wire).await.map_err(map_imap)?;
+
+        // 1. The MIME structure only; no content is downloaded yet.
+        let fetches: Vec<Fetch> = c
+            .session
+            .uid_fetch(uid.to_string(), "(UID BODYSTRUCTURE)")
+            .await
+            .map_err(map_imap)?
+            .try_collect()
+            .await
+            .map_err(map_imap)?;
+        let f = fetches
+            .iter()
+            .find(|f| f.uid == Some(uid))
+            .ok_or_else(|| Error::NotFound(format!("message UID {uid} in {display}")))?;
+        let bs = f
+            .bodystructure()
+            .ok_or_else(|| Error::Imap(format!("server returned no BODYSTRUCTURE for UID {uid}")))?;
+        let single_part = !matches!(bs, async_imap::imap_proto::BodyStructure::Multipart { .. });
+        let leaves = mime::leaves(bs);
+        let attachments: Vec<&mime::Leaf> = leaves.iter().filter(|l| l.is_attachment).collect();
+
+        let candidates: Vec<&mime::Leaf> = match selector {
+            AttachmentSelector::Index(i) => {
+                if attachments.is_empty() {
+                    return Err(Error::NotFound(format!(
+                        "message UID {uid} in {display} has no attachments"
+                    )));
+                }
+                let leaf = attachments.get(*i).ok_or_else(|| {
+                    Error::invalid(format!(
+                        "index {i} is out of range: message UID {uid} has {} attachment(s), indexes 0–{}",
+                        attachments.len(),
+                        attachments.len() - 1
+                    ))
+                })?;
+                vec![*leaf]
+            }
+            AttachmentSelector::Filename(_) => {
+                if attachments.is_empty() {
+                    return Err(Error::NotFound(format!(
+                        "message UID {uid} in {display} has no attachments"
+                    )));
+                }
+                attachments.clone()
+            }
+            AttachmentSelector::Part(p) => {
+                let want = mime::parse_part(p)
+                    .ok_or_else(|| Error::invalid(format!("part must look like \"2\" or \"1.3\", got {p:?}")))?;
+                let want = want.iter().map(u32::to_string).collect::<Vec<_>>().join(".");
+                let leaf = leaves.iter().find(|l| l.part == want).ok_or_else(|| {
+                    Error::NotFound(format!(
+                        "part {want} in message UID {uid} (leaf parts: {})",
+                        leaves.iter().map(|l| l.part.as_str()).collect::<Vec<_>>().join(", ")
+                    ))
+                })?;
+                vec![leaf]
+            }
+        };
+
+        // 2. MIME headers of the candidates, so names match read-email exactly.
+        let named = Self::fetch_part_names(c, uid, &candidates, single_part).await?;
+        let chosen = match selector {
+            AttachmentSelector::Filename(want) => pick_by_name(want, &named, uid)?,
+            _ => 0,
+        };
+        let leaf = candidates[chosen];
+        let (filename, content_type) = named[chosen].clone();
+        let too_large = |size: usize| {
+            Error::TooLarge(format!(
+                "attachment {filename:?} is {} ({size} bytes); get-attachment returns at most {} ({max_bytes} bytes)",
+                human_size(size),
+                human_size(max_bytes)
+            ))
+        };
+        let estimate = leaf.encoding.min_decoded_size(leaf.octets);
+        if estimate > max_bytes {
+            return Err(too_large(estimate));
+        }
+
+        // 3. The part itself.
+        let path = SectionPath::Part(mime::parse_part(&leaf.part).unwrap_or_default(), None);
+        let fetches: Vec<Fetch> = c
+            .session
+            .uid_fetch(uid.to_string(), format!("(UID BODY.PEEK[{}])", leaf.part))
+            .await
+            .map_err(map_imap)?
+            .try_collect()
+            .await
+            .map_err(map_imap)?;
+        let raw = fetches
+            .iter()
+            .find(|f| f.uid == Some(uid))
+            .and_then(|f| f.section(&path))
+            .ok_or_else(|| Error::Imap(format!("server returned no data for part {} of UID {uid}", leaf.part)))?;
+        let data = mime::decode(leaf.encoding, raw);
+        if data.len() > max_bytes {
+            return Err(too_large(data.len()));
+        }
+
+        Ok(AttachmentData {
+            uid,
+            folder: display,
+            index: attachments.iter().position(|a| a.part == leaf.part),
+            part: leaf.part.clone(),
+            filename,
+            content_type,
+            transfer_encoding: leaf.encoding.as_str(),
+            data,
+        })
+    }
+
+    /// (filename, content type) of each part, read from its MIME header with
+    /// the same parser and fallbacks as read-email.
+    async fn fetch_part_names(
+        c: &mut Conn,
+        uid: u32,
+        parts: &[&mime::Leaf],
+        single_part: bool,
+    ) -> Result<Vec<(String, String)>> {
+        // A single-part message's MIME header is the message header.
+        let section = |leaf: &mime::Leaf| -> (String, SectionPath) {
+            if single_part {
+                ("HEADER".into(), SectionPath::Full(MessageSection::Header))
+            } else {
+                (
+                    format!("{}.MIME", leaf.part),
+                    SectionPath::Part(mime::parse_part(&leaf.part).unwrap_or_default(), Some(MessageSection::Mime)),
+                )
+            }
+        };
+        let mut items: Vec<String> = parts.iter().map(|l| format!("BODY.PEEK[{}]", section(l).0)).collect();
+        items.dedup();
+        let fetches: Vec<Fetch> = c
+            .session
+            .uid_fetch(uid.to_string(), format!("(UID {})", items.join(" ")))
+            .await
+            .map_err(map_imap)?
+            .try_collect()
+            .await
+            .map_err(map_imap)?;
+        let f = fetches.iter().find(|f| f.uid == Some(uid));
+        let parser = MessageParser::default();
+        Ok(parts
+            .iter()
+            .map(|leaf| {
+                let header = f
+                    .and_then(|f| f.section(&section(leaf).1))
+                    .and_then(|h| parser.parse_headers(h));
+                let part = header.as_ref().and_then(|m| m.parts.first());
+                (
+                    part.and_then(|p| p.attachment_name())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| UNNAMED.into()),
+                    part.and_then(mime_type_of).unwrap_or_else(|| leaf.mime_type.clone()),
+                )
+            })
+            .collect())
+    }
+
     async fn op_set_seen(c: &mut Conn, folder: &str, uid: u32, seen: bool) -> Result<()> {
         let (display, wire) = Self::resolve_folder(c, folder).await?;
         c.session.select(&wire).await.map_err(map_imap)?;
@@ -499,6 +723,54 @@ impl Imap {
             return Err(Error::NotFound(format!("message UID {uid} in {display}")));
         }
         Ok(())
+    }
+}
+
+const UNNAMED: &str = "(unnamed)";
+
+fn mime_type_of<'x>(h: &impl MimeHeaders<'x>) -> Option<String> {
+    h.content_type().map(|ct| match ct.subtype() {
+        Some(sub) => format!("{}/{}", ct.ctype(), sub),
+        None => ct.ctype().to_string(),
+    })
+}
+
+/// Pick an attachment by file name: an exact match first, then one that
+/// differs only in case or surrounding spaces.
+fn pick_by_name(want: &str, named: &[(String, String)], uid: u32) -> Result<usize> {
+    let exact: Vec<usize> = (0..named.len()).filter(|&i| named[i].0 == want).collect();
+    let found = if exact.is_empty() {
+        let want = want.trim().to_lowercase();
+        (0..named.len())
+            .filter(|&i| named[i].0.trim().to_lowercase() == want)
+            .collect()
+    } else {
+        exact
+    };
+    match found.as_slice() {
+        [i] => Ok(*i),
+        [] => Err(Error::NotFound(format!(
+            "attachment named {want:?} in message UID {uid}. Attachments: {}",
+            named
+                .iter()
+                .enumerate()
+                .map(|(i, (n, _))| format!("[{i}] {n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+        many => Err(Error::invalid(format!(
+            "{} attachments are named {want:?} (indexes {}); pass index instead",
+            many.len(),
+            many.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
+        ))),
+    }
+}
+
+fn human_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
     }
 }
 
@@ -622,6 +894,29 @@ mod tests {
             "[AUTHENTICATIONFAILED] Authentication Failed"
         );
         assert_eq!(server_text("plain"), "plain");
+    }
+
+    #[test]
+    fn picks_attachment_by_name() {
+        let named: Vec<(String, String)> = ["CARD_EUR_004267_155839766.xlsx", "CARD_EUR_803308_155734668.xlsx", "a.pdf", "A.PDF"]
+            .iter()
+            .map(|n| (n.to_string(), "application/octet-stream".to_string()))
+            .collect();
+        assert_eq!(pick_by_name("CARD_EUR_803308_155734668.xlsx", &named, 1).unwrap(), 1);
+        assert_eq!(pick_by_name(" card_eur_004267_155839766.XLSX ", &named, 1).unwrap(), 0);
+        // Exact match wins over case-insensitive ones.
+        assert_eq!(pick_by_name("A.PDF", &named, 1).unwrap(), 3);
+        // Case-insensitive match is ambiguous.
+        let err = pick_by_name("a.Pdf", &named, 1).unwrap_err().to_string();
+        assert!(err.contains("indexes 2, 3"), "{err}");
+        let err = pick_by_name("missing.txt", &named, 1).unwrap_err().to_string();
+        assert!(err.starts_with("Not found") && err.contains("[1] CARD_EUR_803308_155734668.xlsx"), "{err}");
+    }
+
+    #[test]
+    fn formats_sizes() {
+        assert_eq!(human_size(72518), "71 KB");
+        assert_eq!(human_size(25 * 1024 * 1024), "25.0 MB");
     }
 
     #[test]
